@@ -1,0 +1,4 @@
+spark/output/
+__pycache__/
+*.log
+*.zip

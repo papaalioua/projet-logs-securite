@@ -1,0 +1,4 @@
+http.host: "0.0.0.0"
+xpack.monitoring.enabled: false
+# Noms de champs maîtrisés par le pipeline (pas de renommage ECS automatique)
+pipeline.ecs_compatibility: disabled

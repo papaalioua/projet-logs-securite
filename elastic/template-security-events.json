@@ -1,0 +1,30 @@
+{
+  "index_patterns": ["security-events*"],
+  "template": {
+    "settings": { "number_of_shards": 1, "number_of_replicas": 0 },
+    "mappings": {
+      "dynamic": false,
+      "properties": {
+        "ts":             { "type": "date" },
+        "ingest_ts":      { "type": "date" },
+        "day":            { "type": "date", "format": "yyyy-MM-dd" },
+        "event_id":       { "type": "keyword" },
+        "host":           { "type": "keyword" },
+        "source":         { "type": "keyword" },
+        "systeme":        { "type": "keyword" },
+        "type_evenement": { "type": "keyword" },
+        "categorie":      { "type": "keyword" },
+        "utilisateur":    { "type": "keyword" },
+        "adresse_ip":     { "type": "keyword" },
+        "severite":       { "type": "keyword" },
+        "severite_score": { "type": "integer" },
+        "http_status":    { "type": "integer" },
+        "http_method":    { "type": "keyword" },
+        "http_path":      { "type": "keyword" },
+        "win_event_id":   { "type": "integer" },
+        "logon_type":     { "type": "integer" },
+        "message":        { "type": "text" }
+      }
+    }
+  }
+}

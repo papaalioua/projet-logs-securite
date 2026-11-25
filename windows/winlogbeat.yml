@@ -1,0 +1,21 @@
+# Winlogbeat — DC01 (Windows Server / Active Directory)
+# Événements retenus (journal Security) :
+#   4624 ouverture de session réussie       4625 échec d'ouverture de session
+#   4771 échec pré-authentification Kerberos 4776 validation NTLM (succès/échec selon Status)
+#   4740 compte verrouillé                  4720 compte créé
+#   4728/4732/4756 ajout d'un membre à un groupe de sécurité
+winlogbeat.event_logs:
+  - name: Security
+    event_id: 4624, 4625, 4740, 4771, 4776, 4720, 4728, 4732, 4756
+    ignore_older: 24h
+  - name: System
+    level: critical, error
+    ignore_older: 24h
+
+output.logstash:
+  hosts: ["192.168.100.1:5044"]
+
+logging.level: info
+logging.to_files: true
+logging.files:
+  path: C:/ProgramData/winlogbeat/logs

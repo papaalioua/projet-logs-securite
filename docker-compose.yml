@@ -1,0 +1,309 @@
+# =====================================================================
+#  Projet : Collecte, centralisation et analyse Big Data des logs de sécurité
+#  Chaîne : Filebeat/Winlogbeat -> Logstash -> Kafka -> Spark Structured Streaming
+#           -> Cassandra (stockage principal) + Elasticsearch -> Kibana
+#
+#  Démarrage :   docker compose up -d --build
+#  Arrêt     :   docker compose down          (les données restent dans les volumes)
+#  Reset     :   docker compose down -v       (supprime TOUTES les données)
+#
+#  Budget mémoire total (limites) ~ 8 Go (usage réel mesuré ~ 5 Go)
+# =====================================================================
+name: seclogs
+
+x-logging: &logging
+  driver: json-file
+  options: { max-size: "10m", max-file: "2" }
+
+services:
+
+  # ------------------------------------------------------------------
+  # Machine 1 — Serveur Web Linux (Ubuntu + Nginx + SSH + rsyslog + Filebeat)
+  # ------------------------------------------------------------------
+  web:
+    build:
+      context: ./web
+      args:
+        ELASTIC_VERSION: ${ELASTIC_VERSION}
+    container_name: srv-web
+    hostname: srv-web
+    ports:
+      - "8088:80"     # http://localhost:8088 (8080 souvent pris par Oracle)
+      - "2222:22"     # ssh -p 2222 webadmin@localhost
+    depends_on:
+      logstash: { condition: service_started }
+    mem_limit: 384m
+    restart: unless-stopped
+    logging: *logging
+
+  # ------------------------------------------------------------------
+  # Logstash : réception Beats (5044), parsing, normalisation -> Kafka
+  # ------------------------------------------------------------------
+  logstash:
+    image: docker.elastic.co/logstash/logstash:${ELASTIC_VERSION}
+    container_name: logstash
+    ports:
+      - "5044:5044"   # Filebeat (réseau Docker) + Winlogbeat (VM Windows -> 192.168.100.1:5044)
+    environment:
+      LS_JAVA_OPTS: "-Xms384m -Xmx384m"
+    volumes:
+      - ./logstash/config/logstash.yml:/usr/share/logstash/config/logstash.yml
+      - ./logstash/pipeline:/usr/share/logstash/pipeline
+    depends_on:
+      kafka-init: { condition: service_completed_successfully }
+    mem_limit: 900m
+    restart: unless-stopped
+    logging: *logging
+
+  # ------------------------------------------------------------------
+  # Kafka (mode KRaft, sans ZooKeeper)
+  # ------------------------------------------------------------------
+  kafka:
+    image: apache/kafka:${KAFKA_VERSION}
+    container_name: kafka
+    hostname: kafka
+    user: "0:0"
+    ports:
+      - "29092:29092" # accès depuis le PC hôte : localhost:29092
+    environment:
+      CLUSTER_ID: "q1Sh-9_ISia_zwGINzRvyQ"
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093,EXTERNAL://:29092
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,EXTERNAL://localhost:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,EXTERNAL:PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      KAFKA_LOG_RETENTION_HOURS: 168
+      KAFKA_HEAP_OPTS: "-Xms384m -Xmx384m"
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 > /dev/null 2>&1"]
+      interval: 10s
+      timeout: 15s
+      retries: 15
+      start_period: 20s
+    mem_limit: 768m
+    restart: unless-stopped
+    logging: *logging
+
+  # Création du topic security-logs (s'exécute une fois puis s'arrête)
+  kafka-init:
+    image: apache/kafka:${KAFKA_VERSION}
+    container_name: kafka-init
+    depends_on:
+      kafka: { condition: service_healthy }
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists \
+          --topic security-logs --partitions 3 --replication-factor 1 &&
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --describe --topic security-logs
+    restart: "no"
+    logging: *logging
+
+  # ------------------------------------------------------------------
+  # Cassandra : STOCKAGE PRINCIPAL (Option A)
+  # ------------------------------------------------------------------
+  cassandra:
+    image: cassandra:${CASSANDRA_VERSION}
+    container_name: cassandra
+    ports:
+      - "9042:9042"
+    environment:
+      MAX_HEAP_SIZE: 512M
+      HEAP_NEWSIZE: 128M
+      CASSANDRA_CLUSTER_NAME: SecLogsCluster
+      CASSANDRA_DC: dc1
+      CASSANDRA_ENDPOINT_SNITCH: GossipingPropertyFileSnitch
+    volumes:
+      - cassandra-data:/var/lib/cassandra
+    healthcheck:
+      test: ["CMD-SHELL", "cqlsh -e 'describe keyspaces' > /dev/null 2>&1"]
+      interval: 15s
+      timeout: 15s
+      retries: 20
+      start_period: 60s
+    mem_limit: 1500m
+    restart: unless-stopped
+    logging: *logging
+
+  # Création du keyspace et des tables (s'exécute une fois puis s'arrête)
+  cassandra-init:
+    image: cassandra:${CASSANDRA_VERSION}
+    container_name: cassandra-init
+    depends_on:
+      cassandra: { condition: service_healthy }
+    volumes:
+      - ./cassandra/schema.cql:/schema.cql:ro
+    entrypoint: ["cqlsh", "cassandra", "9042", "-f", "/schema.cql"]
+    restart: "no"
+    logging: *logging
+
+  # ------------------------------------------------------------------
+  # Elasticsearch + Kibana : indexation / visualisation (couche complémentaire)
+  # ------------------------------------------------------------------
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:${ELASTIC_VERSION}
+    container_name: elasticsearch
+    ports:
+      - "9200:9200"
+    environment:
+      discovery.type: single-node
+      xpack.security.enabled: "false"          # laboratoire uniquement (voir rapport)
+      cluster.routing.allocation.disk.threshold_enabled: "false"
+      ES_JAVA_OPTS: "-Xms768m -Xmx768m"
+    volumes:
+      - es-data:/usr/share/elasticsearch/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s http://localhost:9200/_cluster/health | grep -Eq '\"status\":\"(green|yellow)\"'"]
+      interval: 10s
+      timeout: 10s
+      retries: 30
+      start_period: 30s
+    mem_limit: 1800m
+    restart: unless-stopped
+    logging: *logging
+
+  # Templates d'index (mapping explicite des champs)
+  es-setup:
+    image: curlimages/curl:8.10.1
+    container_name: es-setup
+    depends_on:
+      elasticsearch: { condition: service_healthy }
+    volumes:
+      - ./elastic:/init:ro
+    entrypoint: ["/bin/sh", "/init/es-setup.sh"]
+    restart: "no"
+    logging: *logging
+
+  kibana:
+    image: docker.elastic.co/kibana/kibana:${ELASTIC_VERSION}
+    container_name: kibana
+    ports:
+      - "5601:5601"   # http://localhost:5601
+    environment:
+      ELASTICSEARCH_HOSTS: '["http://elasticsearch:9200"]'
+      NODE_OPTIONS: "--max-old-space-size=700"
+      TELEMETRY_OPTIN: "false"
+    depends_on:
+      elasticsearch: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s http://localhost:5601/api/status | grep -q '\"level\":\"available\"'"]
+      interval: 15s
+      timeout: 10s
+      retries: 40
+      start_period: 60s
+    mem_limit: 1100m
+    restart: unless-stopped
+    logging: *logging
+
+  # Data views + tableau de bord Kibana
+  kibana-setup:
+    image: curlimages/curl:8.10.1
+    container_name: kibana-setup
+    depends_on:
+      kibana: { condition: service_healthy }
+      es-setup: { condition: service_completed_successfully }
+    volumes:
+      - ./elastic:/init:ro
+    entrypoint: ["/bin/sh", "/init/kibana-setup.sh"]
+    restart: "no"
+    logging: *logging
+
+  # ------------------------------------------------------------------
+  # Spark Structured Streaming : Kafka -> nettoyage -> règles -> Cassandra + ES
+  # ------------------------------------------------------------------
+  spark:
+    image: apache/spark:${SPARK_IMAGE_TAG}
+    container_name: spark
+    user: root
+    ports:
+      - "4040:4040"   # Spark UI : http://localhost:4040
+    environment:
+      KAFKA_BOOTSTRAP: kafka:9092
+      KAFKA_TOPIC: security-logs
+      CASSANDRA_HOST: cassandra
+      ES_NODES: elasticsearch
+      CHECKPOINT_DIR: /data/checkpoints
+      OUTPUT_DIR: /data/output
+    volumes:
+      - ./spark/app:/opt/app:ro
+      - ./spark/output:/data/output
+      - spark-checkpoints:/data/checkpoints
+      - spark-ivy:/opt/ivy
+    entrypoint: ["/opt/spark/bin/spark-submit"]
+    command:
+      - --master
+      - local[3]
+      - --driver-memory
+      - 900m
+      - --conf
+      - spark.jars.ivy=/opt/ivy
+      - --packages
+      - ${SPARK_PACKAGES}
+      - /opt/app/security_stream.py
+    depends_on:
+      kafka-init: { condition: service_completed_successfully }
+      cassandra-init: { condition: service_completed_successfully }
+      es-setup: { condition: service_completed_successfully }
+    mem_limit: 1600m
+    restart: unless-stopped
+    logging: *logging
+
+  # Analyses batch sur Cassandra (lancé à la demande) :
+  #   docker compose run --rm spark-batch
+  spark-batch:
+    image: apache/spark:${SPARK_IMAGE_TAG}
+    profiles: ["tools"]
+    user: root
+    environment:
+      CASSANDRA_HOST: cassandra
+      OUTPUT_DIR: /data/output
+    volumes:
+      - ./spark/app:/opt/app:ro
+      - ./spark/output:/data/output
+      - spark-ivy:/opt/ivy
+    entrypoint: ["/opt/spark/bin/spark-submit"]
+    command:
+      - --master
+      - local[2]
+      - --driver-memory
+      - 700m
+      - --conf
+      - spark.jars.ivy=/opt/ivy
+      - --packages
+      - ${SPARK_PACKAGES}
+      - /opt/app/analyse_cassandra.py
+    mem_limit: 1200m
+    logging: *logging
+
+  # ------------------------------------------------------------------
+  # Poste de test (remplace Kali pour les tests T1-T3, T6 côté Linux)
+  #   docker compose exec attacker bash /tests/linux-tests.sh all
+  # ------------------------------------------------------------------
+  attacker:
+    build: ./attacker
+    container_name: attacker
+    hostname: poste-test
+    volumes:
+      - ./tests:/tests:ro
+    command: ["sleep", "infinity"]
+    mem_limit: 128m
+    restart: unless-stopped
+    logging: *logging
+
+volumes:
+  kafka-data:
+  cassandra-data:
+  es-data:
+  spark-checkpoints:
+  spark-ivy:

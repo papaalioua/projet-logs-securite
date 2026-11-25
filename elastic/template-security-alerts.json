@@ -1,0 +1,27 @@
+{
+  "index_patterns": ["security-alerts*"],
+  "template": {
+    "settings": { "number_of_shards": 1, "number_of_replicas": 0 },
+    "mappings": {
+      "dynamic": false,
+      "properties": {
+        "alert_id":     { "type": "keyword" },
+        "day":          { "type": "date", "format": "yyyy-MM-dd" },
+        "window_start": { "type": "date" },
+        "window_end":   { "type": "date" },
+        "first_seen":   { "type": "date" },
+        "last_seen":    { "type": "date" },
+        "detected_at":  { "type": "date" },
+        "rule":         { "type": "keyword" },
+        "rule_key":     { "type": "keyword" },
+        "severite":     { "type": "keyword" },
+        "nb_events":    { "type": "integer" },
+        "nb_echecs":    { "type": "integer" },
+        "nb_succes":    { "type": "integer" },
+        "hosts":        { "type": "keyword" },
+        "ips":          { "type": "keyword" },
+        "description":  { "type": "text" }
+      }
+    }
+  }
+}

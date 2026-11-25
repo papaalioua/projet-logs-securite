@@ -1,0 +1,40 @@
+# Filebeat — serveur Web Linux (srv-web)
+# Collecte : accès HTTP, erreurs Nginx, authentification (SSH/sudo), syslog
+# Champ fields.log_type = indique à Logstash quel parseur appliquer.
+
+name: srv-web
+
+filebeat.inputs:
+  - type: filestream
+    id: nginx-access
+    paths: ["/var/log/nginx/access.log"]
+    fields: { log_type: nginx_access }
+
+  - type: filestream
+    id: nginx-error
+    paths: ["/var/log/nginx/error.log"]
+    fields: { log_type: nginx_error }
+
+  - type: filestream
+    id: linux-auth
+    paths: ["/var/log/auth.log"]
+    fields: { log_type: linux_auth }
+
+  - type: filestream
+    id: linux-syslog
+    paths: ["/var/log/syslog"]
+    fields: { log_type: linux_syslog }
+    # on ignore le bruit de rsyslog/supervisor
+    exclude_lines: ['rsyslogd', 'supervisord']
+
+processors:
+  - add_fields:
+      target: host
+      fields:
+        name: srv-web
+
+output.logstash:
+  hosts: ["logstash:5044"]
+
+logging.level: info
+logging.metrics.enabled: false
